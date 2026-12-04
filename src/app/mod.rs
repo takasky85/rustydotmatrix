@@ -1,10 +1,15 @@
 //! The RetroImpact window: open captures in tabs, look at the sheets, tune the look, organise pages, export.
+mod audio;
+mod browser;
+mod files;
 mod canvas;
 mod dialogs;
 mod gfx;
 mod icons;
 mod menus;
 mod panel;
+mod play;
+mod printhead;
 mod tab;
 mod thumbs;
 #[cfg(windows)]
@@ -42,6 +47,8 @@ pub enum Tool {
 /// Everything menus, toolbar, shortcuts and panels can ask for.
 pub enum Action {
     Open,
+    /// The system's own file dialog.
+    OpenSystem,
     OpenPath(PathBuf),
     ClearRecent,
     Sample(usize),
@@ -50,10 +57,14 @@ pub enum Action {
     SelectTab(usize),
     StepTab(i32),
     SaveRaw,
+    /// Ask about deleting the file of the tab that is showing, or of the tab with this id.
+    DeleteFile(Option<u64>),
     Export(Format),
     Quit,
     CopyPage(Option<usize>),
     Reroll,
+    Playback,
+    StopPlayback,
     ResetLook,
     Look(usize),
     ToggleHoles,
@@ -104,6 +115,10 @@ pub struct App {
     tx: mpsc::Sender<Converted>,
     rx: mpsc::Receiver<Converted>,
     recent: Vec<PathBuf>,
+    /// The tab whose file we are asking about deleting.
+    asking_delete: Option<(u64, PathBuf, bool)>,
+    /// A file on its way to the Recycle Bin.
+    deleting: Option<(u64, PathBuf, mpsc::Receiver<Result<(), String>>)>,
     export: ExportDlg,
     vp_cfg: Config,
     vprinter: Option<VirtualPrinter>,
@@ -113,6 +128,8 @@ pub struct App {
     show_vp: bool,
     show_printers: bool,
     show_about: bool,
+    browser: browser::Browser,
+    playback: Option<play::Playback>,
     zoom_entry: String,
     error: String,
     notice: String,
@@ -166,6 +183,8 @@ impl App {
             tx,
             rx,
             recent,
+            asking_delete: None,
+            deleting: None,
             export: ExportDlg::default(),
             vp_cfg,
             vprinter: None,
@@ -175,6 +194,8 @@ impl App {
             show_vp: false,
             show_printers: false,
             show_about: false,
+            browser: browser::Browser::default(),
+            playback: None,
             zoom_entry: String::new(),
             error: String::new(),
             notice: String::new(),
@@ -283,6 +304,33 @@ impl App {
         }
     }
 
+    /// The question about deleting an open file, and what comes of the answer.
+    fn delete_file(&mut self, ctx: &egui::Context) {
+        if let Some((id, path, recyclable)) = self.asking_delete.clone() {
+            if let Some(yes) = browser::ask_delete(ctx, std::slice::from_ref(&path), recyclable) {
+                self.asking_delete = None;
+                if yes {
+                    let rx = files::recycle_later(ctx, vec![path.clone()]);
+                    self.deleting = Some((id, path, rx));
+                }
+            }
+        }
+        let Some(result) = self.deleting.as_ref().and_then(|d| d.2.try_recv().ok()) else { return };
+        let Some((id, path, _)) = self.deleting.take() else { return };
+        match result {
+            Ok(()) => {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    self.close_tab(i);
+                }
+                self.recent.retain(|p| p != &path);
+                self.error.clear();
+                self.notice = format!("Deleted {}", path.display());
+            }
+            Err(e) => self.error = format!("Could not delete {}: {e}", file_name(&path)),
+        }
+        ctx.request_repaint();
+    }
+
     fn vp_start(&mut self) {
         self.vprinter = None; // frees the port and the pipe before we take them again
         let (tx, ctx) = (std::sync::Mutex::new(self.vp_tx.clone()), self.ctx.clone());
@@ -327,6 +375,16 @@ impl App {
     fn run(&mut self, a: Action) {
         match a {
             Action::Open => {
+                let mut places: Vec<(String, PathBuf)> = Vec::new();
+                for (label, dir) in [("Print jobs", &self.vp_cfg.folder), ("Hot folder", &self.vp_cfg.watch)] {
+                    places.push((label.into(), PathBuf::from(dir.trim())));
+                }
+                for dir in self.recent.iter().filter_map(|p| p.parent()).take(6) {
+                    places.push((file_name(dir), dir.to_path_buf()));
+                }
+                self.browser.show_in(&self.ctx, &self.prefs.last_dir, &places);
+            }
+            Action::OpenSystem => {
                 let mut d = rfd::FileDialog::new()
                     .set_title("Open raw printer data")
                     .add_filter("Raw printer data", &["prn", "bin", "dat", "txt", "out", "lst", "spool", "raw"])
@@ -382,6 +440,22 @@ impl App {
                     self.current = (self.current as i32 + d).rem_euclid(n) as usize;
                 }
             }
+            Action::DeleteFile(id) => {
+                let t = match id {
+                    Some(id) => self.tabs.iter().find(|t| t.id == id),
+                    None => self.tab(),
+                };
+                if let Some((id, path)) = t.and_then(|t| Some((t.id, t.path.clone()?))) {
+                    if self.deleting.is_none() {
+                        let recyclable = files::recyclable(&files::drives_now(), &path);
+                        // the question is about what can be seen
+                        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                            self.current = i;
+                        }
+                        self.asking_delete = Some((id, path, recyclable));
+                    }
+                }
+            }
             Action::SaveRaw => {
                 let Some(t) = self.tab() else { return };
                 let base: String = t.name.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
@@ -420,6 +494,19 @@ impl App {
                     }
                 }
             }
+            Action::Playback => {
+                self.stop_playback();
+                if let Some(t) = self.tabs.get(self.current) {
+                    match &t.doc {
+                        Some(doc) if !t.pages.visible().is_empty() => {
+                            let (pages, settings) = (t.pages.visible(), t.settings(&self.settings));
+                            self.playback = Some(play::Playback::new(&self.ctx, t.id, doc.clone(), settings, pages, t.current));
+                        }
+                        _ => self.error = "There are no pages to play.".into(),
+                    }
+                }
+            }
+            Action::StopPlayback => self.stop_playback(),
             Action::Reroll => {
                 let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
                 self.settings.seed = (retroimpact::render::dots::Rng::new(t).next_u64() % 1_000_000) as i64;
@@ -539,6 +626,12 @@ impl App {
         }
     }
 
+    fn stop_playback(&mut self) {
+        if let Some(mut p) = self.playback.take() {
+            p.release(&mut self.gfx);
+        }
+    }
+
     /// Change a layout preference and stay on the current page.
     fn relayout(&mut self, change: impl FnOnce(&mut Prefs)) {
         change(&mut self.prefs);
@@ -590,19 +683,30 @@ impl eframe::App for App {
                 self.open_data(name, None, b.to_vec());
             }
         }
+        // playback belongs to the document it was started on
+        let stale = self.playback.as_ref().is_some_and(|p| !self.tab().is_some_and(|t| t.id == p.tab && t.doc.as_ref().is_some_and(|d| Arc::ptr_eq(d, &p.doc))));
+        if stale {
+            self.stop_playback();
+        }
         let mut actions = Vec::new();
-        self.shortcuts(ctx, &mut actions);
+        // the open window and the playback have keys of their own
+        if !self.browser.open && self.playback.is_none() && self.asking_delete.is_none() {
+            self.shortcuts(ctx, &mut actions);
+        }
 
         egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui, &mut actions));
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ui, &mut actions));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
+        let playing = self.playback.is_some();
+        if !playing {
         egui::SidePanel::left("settings").resizable(true).default_width(300.0).min_width(260.0).show(ctx, |ui| {
             egui::TopBottomPanel::bottom("picker").show_inside(ui, |ui| self.printer_picker(ui, &mut actions));
             egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.look_panel(ui, &mut actions));
             });
         });
-        if self.prefs.show_thumbs && !self.tabs.is_empty() {
+        }
+        if !playing && self.prefs.show_thumbs && !self.tabs.is_empty() {
             egui::SidePanel::left("thumbs").resizable(true).default_width(150.0).min_width(120.0).show(ctx, |ui| {
                 let i = self.current;
                 if let Some(t) = self.tabs.get_mut(i) {
@@ -614,6 +718,10 @@ impl eframe::App for App {
             egui::TopBottomPanel::top("tabs").show(ctx, |ui| self.tab_strip(ui, &mut actions));
         }
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
+            if let Some(p) = &mut self.playback {
+                p.ui(ui, &mut self.gfx, &mut self.prefs, &mut actions);
+                return;
+            }
             let view = canvas::ViewOpts { columns: self.prefs.columns, continuous: self.prefs.continuous, tool: self.tool };
             let i = self.current;
             match self.tabs.get_mut(i) {
@@ -625,9 +733,13 @@ impl eframe::App for App {
                 }
             }
         });
+        let p = &mut self.prefs;
+        let remembered = browser::BrowserPrefs { dir: &mut p.last_dir, width: &mut p.browse_w, sort: &mut p.browse_sort, reverse: &mut p.browse_reverse, kind: &mut p.browse_kind, details: &mut p.browse_details, maximized: &mut p.browse_max };
+        self.browser.window(ctx, &self.settings, &mut self.gfx, remembered, &mut actions);
         self.export_window(ctx);
         self.virtual_printer_window(ctx, &mut actions);
         self.help_windows(ctx);
+        self.delete_file(ctx);
 
         let acted = !actions.is_empty();
         for a in actions {
@@ -665,6 +777,9 @@ fn show_error(msg: &str) {
 
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
+        if std::thread::current().name() == Some(browser::THREAD) {
+            return; // a file that cannot be read only loses its picture
+        }
         show_error(&format!("RetroImpact crashed:\n{info}"));
     }));
     // files given to the program (dropped on the .exe, "Open with")

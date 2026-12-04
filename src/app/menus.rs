@@ -58,6 +58,8 @@ impl App {
         hit(Modifiers::CTRL, Key::Tab, Action::StepTab(1));
         hit(CMD, Key::O, Action::Open);
         hit(CMD, Key::W, Action::CloseTab(None));
+        // ahead of plain Delete, which removes pages
+        hit(CMD, Key::Delete, Action::DeleteFile(None));
         hit(CMD, Key::E, Action::Export(Format::Pdf));
         hit(CMD, Key::T, Action::Export(Format::Tiff));
         hit(CMD, Key::Q, Action::Quit);
@@ -74,6 +76,7 @@ impl App {
         hit(Modifiers::NONE, Key::F4, Action::ToggleThumbs);
         hit(Modifiers::NONE, Key::F5, Action::Reload);
         hit(Modifiers::NONE, Key::F8, Action::NextPrinter);
+        hit(Modifiers::NONE, Key::F9, Action::Playback);
         if !typing {
             hit(Modifiers::NONE, Key::PageDown, Action::StepPage(1));
             hit(Modifiers::NONE, Key::PageUp, Action::StepPage(-1));
@@ -90,6 +93,7 @@ impl App {
     pub fn menu_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let has_tab = !self.tabs.is_empty();
         let has_doc = self.tab().is_some_and(|t| t.doc.is_some());
+        let has_file = self.tab().is_some_and(|t| t.path.is_some());
         egui::MenuBar::new().ui(ui, |ui| {
             let file = ui.menu_button("File", |ui| {
                 if item(ui, "Open raw printer data…", "Ctrl+O", true) {
@@ -126,6 +130,9 @@ impl App {
                 }
                 if item(ui, "Save raw data as…", "", has_tab) {
                     actions.push(Action::SaveRaw);
+                }
+                if item(ui, "Delete this file…", "Ctrl+Del", has_file) {
+                    actions.push(Action::DeleteFile(None));
                 }
                 ui.separator();
                 if item(ui, "Virtual printer…", "Ctrl+Shift+P", true) {
@@ -222,6 +229,10 @@ impl App {
                         }
                     }
                 });
+                ui.separator();
+                if item(ui, "Print-head playback…", "F9", has_doc) {
+                    actions.push(Action::Playback);
+                }
                 ui.separator();
                 if item(ui, "Next page", "PgDn", has_doc) {
                     actions.push(Action::StepPage(1));
@@ -334,6 +345,7 @@ impl App {
     pub fn toolbar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let has_doc = self.tab().is_some_and(|t| t.doc.is_some());
         let has_tab = !self.tabs.is_empty();
+        let has_file = self.tab().is_some_and(|t| t.path.is_some());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let mut tool = |ui: &mut egui::Ui, icon: &str, tip: &str, selected: bool, enabled: bool, a: Action| {
@@ -344,6 +356,8 @@ impl App {
             tool(ui, "open", "Open raw printer data (Ctrl+O)", false, true, Action::Open);
             tool(ui, "save", "Export as PDF (Ctrl+E)", false, has_doc, Action::Export(Format::Pdf));
             tool(ui, "reload", "Reload from disk (F5)", false, has_tab, Action::Reload);
+            tool(ui, "trash", "Delete this file (Ctrl+Del)", false, has_file, Action::DeleteFile(None));
+            tool(ui, "play", "Print-head playback: watch and hear it being printed (F9)", self.playback.is_some(), has_doc, if self.playback.is_some() { Action::StopPlayback } else { Action::Playback });
             tool(ui, "printer", "Virtual printer (Ctrl+Shift+P)", self.vprinter.is_some(), true, Action::VirtualPrinterDialog);
             ui.separator();
             tool(ui, "hand", "Hand tool (H): drag to pan. Middle-mouse drag always pans.", self.tool == Tool::Hand, true, Action::ToggleTool(Tool::Hand));
@@ -400,7 +414,7 @@ impl App {
             tool(ui, "prev", "Previous page (PgUp)", false, has_doc, Action::StepPage(-1));
             let (cur, n) = self.tab().map_or((0, 0), |t| (t.current, t.n_pages()));
             let mut page = if n == 0 { 0 } else { cur + 1 };
-            if ui.add_enabled(n > 0, egui::DragValue::new(&mut page).range(1..=n.max(1)).speed(0.1).update_while_editing(false)).on_hover_text("Page (click to type a number)").changed() {
+            if ui.add_enabled(n > 0, egui::DragValue::new(&mut page).range(n.min(1)..=n).speed(0.1).update_while_editing(false)).on_hover_text("Page (click to type a number)").changed() {
                 actions.push(Action::GoTo(page.saturating_sub(1)));
             }
             ui.label(format!(" / {n} "));

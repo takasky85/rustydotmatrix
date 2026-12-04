@@ -1,8 +1,10 @@
 //! GPU renderer: see `render.wgsl` for the passes and `gpu.rs` for the plumbing.
 pub mod dots;
 pub mod gpu;
+pub mod live;
 
-pub use dots::{build_sheet, dots_key, GpuDot, SheetDots};
+pub use dots::{build_sheet, build_sheet_timed, dots_key, GpuDot, SheetDots};
+pub use live::{LivePicture, LiveSheet};
 pub use gpu::{displayed_size, margin_px, supersample, Region, Renderer, SheetBuf, SHADER_SRC};
 
 #[cfg(test)]
@@ -25,6 +27,6 @@ mod tests {
 
     #[test]
     fn params_layout_matches_wgsl() {
-        assert_eq!(std::mem::size_of::<gpu::Params>(), 14 * 16);
+        assert_eq!(std::mem::size_of::<gpu::Params>(), 15 * 16);
     }
 }

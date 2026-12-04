@@ -19,18 +19,31 @@ tab, and **Try next printer** (F8) walks through the other likely ones.
 **Viewing**
 
 * Tabs: open several files at once (dialog, drag and drop, or paths on the command line)
+* An open window laid out like a file browser: a tree of folders and drives on the left (drives plugged in while it is
+  open appear by themselves), a thumbnail view showing the first page of each file or a details list with a preview,
+  maximize, and delete (to the Recycle Bin where the drive has one). It lists only files that look like printer data:
+  every `.prn` and `.spool`, and others (`.bin`, `.txt`, `.out`, `.raw`, ...) whose contents show it. "Files of type"
+  narrows this to `.prn` or widens it to everything. The plain system dialog is one button away
 * Recent files, built-in samples, and the last session reopened on start (can be turned off)
 * One page or two side by side, continuous scrolling, banner layout (all pages in one row)
 * Fit width, fit page, any zoom level, hand tool, zoom-box tool, view rotation
 * Interface text and buttons from 80% to 175% (View > Interface size), without changing the size of the pages
 * Page thumbnails with an organiser: select, delete, hide and restore pages; blank and garbled pages can be folded away
 * Copy a page to the clipboard as an image, reload a file, save the raw printer data
+* Opened a junk job? **Delete this file** (toolbar, File menu or Ctrl+Del) asks, deletes it and closes its tab
 
 **The look:** presets, dot size and density, pin shape, ribbon colour, saturation and wear, custom colour-ribbon inks,
 head misalignment, jitter, paper impact, paper type and ageing, tractor holes, random seed.
 
 **Export:** PDF, TIFF or PNG of all pages, the current page or a range (`1-3,5`); colour, greyscale or 1-bit;
 resolution, JPEG quality or lossless, CCITT Group 4 for 1-bit TIFF, one file per page.
+
+## Print-head playback
+
+**View > Print-head playback** (F9) prints the document in front of you again, from the page you are on to the end:
+the carriage sweeps, the head strikes each dot at its moment and the paper feeds, at the printer's real speed or at 2x,
+5x, 10x, 25x, 50x or 100x. Follow the head close up, or watch the whole page. The noise is synthesised from the same dot
+columns (Windows only for now). Speeds are round figures from the printers' draft speeds.
 
 ## Virtual printer
 
@@ -49,6 +62,10 @@ A job ends when the sender disconnects or goes quiet for a few seconds. A copy o
 For 86Box: set the LPT port device to **Named Pipe**, mode Auto, the pipe path above, and cable type **Raw SPP with
 handshaking**. Either program can be started first.
 
+Over TCP and the named pipe the virtual printer also answers: the ImageWriter "who are you?" question (`ESC ?`) gets
+the identity `IW10C` (changeable), which the Macintosh driver waits for before it prints. It can also send XON when a
+sender connects.
+
 ## Controls
 
 | Action | Keys |
@@ -56,6 +73,7 @@ handshaking**. Either program can be started first.
 | Open / close tab / quit | Ctrl+O / Ctrl+W / Ctrl+Q |
 | Export PDF / TIFF | Ctrl+E / Ctrl+T |
 | Virtual printer | Ctrl+Shift+P |
+| Print-head playback | F9 (Space pauses, arrows skip, Esc closes) |
 | Zoom in / out | Ctrl+= / Ctrl+- (or Ctrl + mouse wheel) |
 | Fit width / fit page / 100% | Ctrl+9 / Ctrl+8 / Ctrl+0 |
 | Hand tool / zoom-box tool | H / Z |
@@ -94,7 +112,7 @@ cargo test --bin rustydotmatrix write_app_ico -- --ignored
 
 ## Not here yet
 
-Print-head playback, the per-printer preview tab of the Python version, and dragging tabs into a different order.
+Saving the playback as a video, the per-printer preview tab of the Python version, and dragging tabs into a different order.
 
 ## Credits
 

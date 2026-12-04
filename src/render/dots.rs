@@ -16,6 +16,8 @@ pub struct GpuDot {
     pub amp: f32,
     /// 0 black ribbon, 1 magenta, 2 cyan, 3 yellow.
     pub ink: u32,
+    /// When the playback strikes it (seconds); 0 outside playback.
+    pub t: f32,
 }
 
 /// Small, fast, seedable generator (SplitMix64) with uniform and normal draws.
@@ -138,6 +140,11 @@ pub fn dot_amplitudes(page: &DotPage, s: &RenderSettings, n_pins: usize) -> (Vec
 
 /// Build the GPU dots of one sheet.
 pub fn build_sheet(page: &DotPage, doc: &Document, s: &RenderSettings) -> SheetDots {
+    build_sheet_timed(page, doc, s, None)
+}
+
+/// Like `build_sheet`, with the moment of every dot of the page (see `Renderer::now`).
+pub fn build_sheet_timed(page: &DotPage, doc: &Document, s: &RenderSettings, times: Option<&[f32]>) -> SheetDots {
     let prof = profile(&page.profile_key).unwrap_or(doc.profile);
     let (pw, ph, kind, tractor, origin_x) = paper_geometry(&s.paper, page.width_in, page.height_in, doc.carriage_in);
     let (amp, dx, dy) = dot_amplitudes(page, s, prof.pins as usize);
@@ -148,16 +155,17 @@ pub fn build_sheet(page: &DotPage, doc: &Document, s: &RenderSettings) -> SheetD
     for i in 0..n {
         let x = (page.x[i] as f64 / U_PER_INCH + origin_x) as f32 + dx[i];
         let y = (page.y[i] as f64 / U_PER_INCH) as f32 + dy[i];
+        let t = times.map_or(0.0, |t| t[i]);
         match colours {
             None => {
                 used[0] = true;
-                dots.push(GpuDot { x, y, amp: amp[i], ink: 0 });
+                dots.push(GpuDot { x, y, amp: amp[i], ink: 0, t });
             }
             Some(c) => {
                 for &ink in color_code_inks(c[i]) {
                     let slot = if ink == 4 { 3 } else { ink as u32 };
                     used[slot as usize] = true;
-                    dots.push(GpuDot { x, y, amp: amp[i], ink: slot });
+                    dots.push(GpuDot { x, y, amp: amp[i], ink: slot, t });
                 }
             }
         }
@@ -210,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_dot_is_16_bytes() {
-        assert_eq!(std::mem::size_of::<GpuDot>(), 16);
+    fn gpu_dot_is_20_bytes() {
+        assert_eq!(std::mem::size_of::<GpuDot>(), 20);
     }
 }

@@ -44,11 +44,25 @@ pub struct Prefs {
     pub last_dir: String,
     /// Size of the interface (menus, buttons, text); 1.0 = normal. Pages are not affected.
     pub ui_scale: f32,
+    /// File > Open: picture width, newest first, files of every type.
+    pub browse_w: f32,
+    /// Column the Open window sorts by: name, date, type, size.
+    pub browse_sort: u8,
+    pub browse_reverse: bool,
+    /// "Files of type" in the Open window: printer data, .prn only, all.
+    pub browse_kind: u8,
+    pub browse_details: bool,
+    pub browse_max: bool,
+    /// Print-head playback: times real speed, whether the view follows the head, and the noise.
+    pub play_speed: f64,
+    pub play_follow: bool,
+    pub play_sound: bool,
+    pub play_volume: f32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { columns: 1, continuous: true, hide_flagged: false, show_thumbs: true, thumb_w: 112.0, reopen_session: true, last_dir: String::new(), ui_scale: 1.0 }
+        Prefs { columns: 1, continuous: true, hide_flagged: false, show_thumbs: true, thumb_w: 112.0, reopen_session: true, last_dir: String::new(), ui_scale: 1.0, browse_w: 150.0, browse_sort: 0, browse_reverse: false, browse_kind: 0, browse_details: false, browse_max: false, play_speed: 1.0, play_follow: true, play_sound: true, play_volume: 0.6 }
     }
 }
 

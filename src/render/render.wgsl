@@ -23,6 +23,7 @@ struct Params {
     tone1: vec4<f32>,    // magenta
     tone2: vec4<f32>,    // cyan
     tone3: vec4<f32>,    // yellow
+    play: vec4<f32>,     // playback time: later dots are not there yet
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -112,6 +113,7 @@ struct DotIn {
     @location(0) pos: vec2<f32>,   // inches on the upright sheet
     @location(1) amp: f32,
     @location(2) ink: u32,
+    @location(3) t: f32,
 };
 
 struct CovV {
@@ -149,6 +151,7 @@ fn vs_cov(@builtin(vertex_index) vi: u32, d: DotIn) -> CovV {
     o.centre = centre;
     o.amp = d.amp;
     o.ink = d.ink;
+    if (d.t > P.play.x) { o.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0); }   // not struck yet: nothing to rasterise
     return o;
 }
 

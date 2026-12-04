@@ -1,12 +1,15 @@
 //! A virtual printer: receive raw printer data over TCP (raw / JetDirect), a Windows named pipe or a hot folder,
 //! one print job at a time.
 //!
+//! Some computers will not print before the printer has answered them: the Macintosh ImageWriter driver asks the
+//! printer who it is (`ESC ?`) and waits. Such questions are answered on the same connection (see `Handshake`).
+//!
 //! A job ends when the sender closes the connection, or when nothing has arrived for `idle` seconds (emulators keep the
 //! connection open). A print that pauses in the middle of a bitmap row is given more time.
 use crate::emu::detect::{is_probe, unfinished_graphics};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,6 +21,9 @@ use std::time::{Duration, Instant, SystemTime};
 pub const MAX_JOB_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_PORT: u16 = 9100;
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\RetroImpact";
+/// What a 10-inch ImageWriter II with a colour ribbon calls itself.
+pub const DEFAULT_ID: &str = "IW10C";
+const XON: u8 = 0x11;
 const POLL: Duration = Duration::from_millis(200);
 /// Silence after which even a half-received bitmap row is given up on.
 const HARD_IDLE: f64 = 30.0;
@@ -39,6 +45,11 @@ pub struct Config {
     pub keep: bool,
     pub folder: String,
     pub autostart: bool,
+    /// Answer the ImageWriter "who are you?" question (ESC ?) with `iw_id`.
+    pub iw_reply: bool,
+    pub iw_id: String,
+    /// Say "ready" (XON) as soon as a sender connects.
+    pub xon: bool,
 }
 
 fn home_sub(name: &str) -> String {
@@ -60,6 +71,9 @@ impl Default for Config {
             keep: true,
             folder: home_sub("RetroImpact Jobs"),
             autostart: false,
+            iw_reply: true,
+            iw_id: DEFAULT_ID.into(),
+            xon: false,
         }
     }
 }
@@ -83,6 +97,7 @@ struct Shared {
     jobs: AtomicUsize,
     bytes: AtomicUsize,
     watch_taken: AtomicUsize,
+    answered: AtomicUsize,
     pipe_state: Mutex<String>,
     watch_settle: Duration,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -103,8 +118,8 @@ impl Shared {
 
     /// `file`: (name, path) for a hot-folder job.
     fn emit(&self, data: Vec<u8>, source: &str, file: Option<(String, PathBuf)>) {
-        if file.is_none() && is_probe(&data) {
-            return; // a program testing the port (55 AA 00 ...), not a print job
+        if file.is_none() && (is_probe(&data) || only_questions(&data)) {
+            return; // a program testing the port (55 AA 00 ...) or asking who we are, not a print job
         }
         let number = self.jobs.fetch_add(1, Ordering::Relaxed) + 1;
         let t = local_time();
@@ -171,6 +186,78 @@ fn local_time() -> [u32; 6] {
     [y as u32, m as u32, d as u32, (s / 3600 % 24) as u32, (s / 60 % 60) as u32, (s % 60) as u32]
 }
 
+/// A stream that is nothing but "who are you?" questions has nothing to print.
+fn only_questions(data: &[u8]) -> bool {
+    !data.is_empty() && data.chunks(2).all(|c| c == [0x1b, b'?'])
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Scan {
+    #[default]
+    Text,
+    Escape,
+    /// Reading the decimal length of a graphics command; each count of it stands for `each` bytes, plus `extra`.
+    Length { digits: u8, value: usize, each: usize, extra: usize },
+    /// Inside picture data, where any byte pair may turn up by chance.
+    Skip(usize),
+}
+
+/// Watches the incoming stream, across chunk borders, for questions the sender waits to have answered.
+#[derive(Debug, Default)]
+pub struct Handshake {
+    state: Scan,
+}
+
+impl Handshake {
+    /// How many times the printer was asked to identify itself (ImageWriter `ESC ?`) in this chunk.
+    pub fn questions(&mut self, chunk: &[u8]) -> usize {
+        let mut asked = 0;
+        let mut i = 0;
+        while i < chunk.len() {
+            let b = chunk[i];
+            i += 1;
+            self.state = match self.state {
+                Scan::Skip(n) => {
+                    let take = n.min(chunk.len() - i + 1);
+                    i += take - 1;
+                    if take == n { Scan::Text } else { Scan::Skip(n - take) }
+                }
+                Scan::Text if b == 0x1b => Scan::Escape,
+                Scan::Text => Scan::Text,
+                Scan::Escape => match b {
+                    // on an Epson, ESC ? is followed by K, L, Y or Z and is not a question
+                    b'?' => {
+                        if !matches!(chunk.get(i), Some(b'K' | b'L' | b'Y' | b'Z')) {
+                            asked += 1;
+                        }
+                        Scan::Text
+                    }
+                    b'G' | b'S' => Scan::Length { digits: 4, value: 0, each: 1, extra: 0 },
+                    b'g' => Scan::Length { digits: 3, value: 0, each: 8, extra: 0 },
+                    b'V' => Scan::Length { digits: 4, value: 0, each: 0, extra: 1 },
+                    b'R' => Scan::Length { digits: 3, value: 0, each: 0, extra: 1 },
+                    0x1b => Scan::Escape,
+                    _ => Scan::Text,
+                },
+                Scan::Length { digits, value, each, extra } if b.is_ascii_digit() => {
+                    let value = value * 10 + (b - b'0') as usize;
+                    if digits > 1 {
+                        Scan::Length { digits: digits - 1, value, each, extra }
+                    } else {
+                        match value * each + extra {
+                            0 => Scan::Text,
+                            n => Scan::Skip(n),
+                        }
+                    }
+                }
+                // not a length after all (an Epson command that happens to share the letter)
+                Scan::Length { .. } => if b == 0x1b { Scan::Escape } else { Scan::Text },
+            };
+        }
+        asked
+    }
+}
+
 /// Gathers the chunks of one connection and decides when a job is complete.
 struct Collector {
     shared: Arc<Shared>,
@@ -178,20 +265,34 @@ struct Collector {
     buf: Vec<u8>,
     last: Instant,
     mid_row: Option<(usize, bool)>,
+    handshake: Handshake,
 }
 
 impl Collector {
     fn new(shared: Arc<Shared>, source: String) -> Self {
-        Collector { shared, source, buf: Vec::new(), last: Instant::now(), mid_row: None }
+        Collector { shared, source, buf: Vec::new(), last: Instant::now(), mid_row: None, handshake: Handshake::default() }
     }
 
-    fn add(&mut self, chunk: &[u8]) {
+    /// What to send as soon as a sender connects.
+    fn greeting(&self) -> &'static [u8] {
+        if self.shared.cfg.xon { &[XON] } else { &[] }
+    }
+
+    /// Take in what arrived; the answer, if any, goes straight back to the sender.
+    fn add(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let asked = self.handshake.questions(chunk);
         self.shared.bytes.fetch_add(chunk.len(), Ordering::Relaxed);
         self.buf.extend_from_slice(chunk);
         self.last = Instant::now();
         if self.buf.len() >= MAX_JOB_BYTES {
             self.flush();
         }
+        if asked == 0 || !self.shared.cfg.iw_reply {
+            return Vec::new();
+        }
+        self.shared.answered.fetch_add(asked, Ordering::Relaxed);
+        // one answer, however often the same chunk asked: the Mac reads a single identity
+        self.shared.cfg.iw_id.trim().bytes().take(64).collect()
     }
 
     fn idle_check(&mut self) {
@@ -246,6 +347,7 @@ impl VirtualPrinter {
             jobs: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             watch_taken: AtomicUsize::new(0),
+            answered: AtomicUsize::new(0),
             pipe_state: Mutex::new(String::new()),
             watch_settle,
             workers: Mutex::new(Vec::new()),
@@ -286,6 +388,10 @@ impl VirtualPrinter {
         let pipe = s.pipe_state.lock().unwrap().clone();
         if !pipe.is_empty() {
             out.push_str(&format!("\nPipe: {pipe}"));
+        }
+        let answered = s.answered.load(Ordering::Relaxed);
+        if answered > 0 {
+            out.push_str(&format!("\nAnswered {answered} \"who are you?\" question(s)"));
         }
         if s.cfg.watch_on {
             out.push_str(&format!("\nHot folder: {} file(s) picked up", s.watch_taken.load(Ordering::Relaxed)));
@@ -331,10 +437,19 @@ fn tcp_conn(shared: Arc<Shared>, mut conn: TcpStream, source: String) {
     }
     let mut col = Collector::new(shared.clone(), source);
     let mut chunk = vec![0u8; 65536];
+    // a sender that never reads must not be able to stall us, so answers have a time limit and may be lost
+    let _ = conn.set_write_timeout(Some(POLL * 5));
+    let _ = conn.set_nodelay(true);
+    let _ = conn.write_all(col.greeting());
     while !shared.stopping() {
         match conn.read(&mut chunk) {
             Ok(0) => break, // the sender closed the connection: that is the end of the job
-            Ok(n) => col.add(&chunk[..n]),
+            Ok(n) => {
+                let answer = col.add(&chunk[..n]);
+                if !answer.is_empty() {
+                    let _ = conn.write_all(&answer);
+                }
+            }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => col.idle_check(),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
@@ -457,8 +572,19 @@ mod win {
     }
 
     fn open_client(name: &str) -> Option<Handle> {
-        let h = unsafe { CreateFileW(wide(name).as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
-        (h != INVALID_HANDLE_VALUE).then_some(Handle(h))
+        // writing is needed to answer the sender; a pipe that only lets us read is still worth reading
+        [GENERIC_READ | GENERIC_WRITE, GENERIC_READ].into_iter().find_map(|access| {
+            let h = unsafe { CreateFileW(wide(name).as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+            (h != INVALID_HANDLE_VALUE).then_some(Handle(h))
+        })
+    }
+
+    /// Send an answer back. If the other end does not take it, it is lost rather than waited for.
+    fn reply(h: &Handle, data: &[u8]) {
+        if !data.is_empty() {
+            let mut sent = 0u32;
+            unsafe { WriteFile(h.0, data.as_ptr(), data.len() as u32, &mut sent, std::ptr::null_mut()) };
+        }
     }
 
     fn set_state(shared: &Shared, text: &str) {
@@ -470,6 +596,7 @@ mod win {
         set_state(shared, "connected");
         let mut col = Collector::new(shared.clone(), "pipe".into());
         let mut buf = vec![0u8; 65536];
+        reply(h, col.greeting());
         while !shared.stopping() {
             let mut avail = 0u32;
             if unsafe { PeekNamedPipe(h.0, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) } == 0 {
@@ -479,7 +606,7 @@ mod win {
                 let mut got = 0u32;
                 let want = avail.min(buf.len() as u32);
                 if unsafe { ReadFile(h.0, buf.as_mut_ptr(), want, &mut got, std::ptr::null_mut()) } != 0 && got > 0 {
-                    col.add(&buf[..got as usize]);
+                    reply(h, &col.add(&buf[..got as usize]));
                 }
             } else {
                 std::thread::sleep(POLL / 4);
@@ -591,6 +718,55 @@ mod tests {
         assert_eq!(rx.recv_timeout(WAIT).unwrap().data, b"FIRST JOB\r\n");
         c.write_all(b"SECOND JOB\r\n").unwrap();
         assert_eq!(rx.recv_timeout(WAIT).unwrap().data, b"SECOND JOB\r\n");
+    }
+
+    #[test]
+    fn questions_are_found_across_chunks_but_not_inside_pictures() {
+        let mut h = Handshake::default();
+        assert_eq!(h.questions(b"\x1b?"), 1);
+        assert_eq!(h.questions(b"text\x1b"), 0);
+        assert_eq!(h.questions(b"?"), 1);
+        // four data bytes that look like a question, split over two chunks
+        assert_eq!(h.questions(b"\x1bG0004\x1b?"), 0);
+        assert_eq!(h.questions(b"\x1b?\x1b?"), 1);
+        // a repeated byte takes one data byte; ESC g counts groups of eight
+        assert_eq!(h.questions(b"\x1bV0009\x1b\x1b?"), 1);
+        assert_eq!(h.questions(b"\x1bg001\x1b?\x1b?\x1b?\x1b?\x1b?"), 1);
+        // Epson's ESC ? K n re-assigns a graphics mode
+        assert_eq!(h.questions(b"\x1b?K\x04"), 0);
+    }
+
+    #[test]
+    fn tcp_sender_gets_the_identity_and_a_bare_question_is_not_a_job() {
+        let (vp, rx) = start(Config { tcp: true, port: 0, xon: true, ..quiet() });
+        let mut c = TcpStream::connect(("127.0.0.1", vp.bound_port.unwrap())).unwrap();
+        c.set_read_timeout(Some(WAIT)).unwrap();
+        let mut got = [0u8; 1];
+        c.read_exact(&mut got).unwrap();
+        assert_eq!(got, [XON]);
+        c.write_all(b"\x1b?").unwrap();
+        let mut got = [0u8; 5];
+        c.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"IW10C");
+        assert!(rx.recv_timeout(Duration::from_millis(900)).is_err());
+        c.write_all(b"NOW PRINT\r\n").unwrap();
+        assert_eq!(rx.recv_timeout(WAIT).unwrap().data, b"NOW PRINT\r\n");
+        assert!(vp.status().contains("Answered 1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pipe_sender_gets_the_identity() {
+        let name = format!(r"\\.\pipe\RetroImpactAsk{}", std::process::id());
+        let (_vp, rx) = start(Config { pipe_on: true, pipe: name.clone(), ..quiet() });
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+        f.write_all(b"\x1b?").unwrap();
+        let mut got = [0u8; 5];
+        f.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"IW10C");
+        f.write_all(b"PAGE\r\n").unwrap();
+        drop(f);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap().data, b"\x1b?PAGE\r\n");
     }
 
     #[test]

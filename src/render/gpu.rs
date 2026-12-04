@@ -14,7 +14,7 @@ pub const OUT_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 pub const SHADER_SRC: &str = include_str!("render.wgsl");
 
-/// Uniforms (matches `Params` in render.wgsl: fourteen vec4).
+/// Uniforms (matches `Params` in render.wgsl: fifteen vec4).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Params {
@@ -32,6 +32,7 @@ pub struct Params {
     pub tone1: [f32; 4],
     pub tone2: [f32; 4],
     pub tone3: [f32; 4],
+    pub play: [f32; 4],
 }
 
 /// A rectangle of the displayed sheet, in pixels.
@@ -48,6 +49,9 @@ pub struct SheetBuf {
     pub sheet: SheetDots,
     buf: wgpu::Buffer,
 }
+
+/// Patches of a few different sizes alternate with whole views during playback.
+const SCRATCH_SIZES: usize = 6;
 
 struct Scratch {
     key: (u32, u32, u32),
@@ -69,9 +73,14 @@ pub struct Renderer {
     pl_blur_h: wgpu::RenderPipeline,
     pl_blur_v: wgpu::RenderPipeline,
     pl_final: wgpu::RenderPipeline,
-    scratch: Option<Scratch>,
+    /// Work textures of the sizes used lately, the latest last.
+    scratch: Vec<Scratch>,
+    /// Where `render_patch` draws before copying into place.
+    patch: Option<wgpu::Texture>,
     /// Largest output tile per axis (tests lower it to exercise the tiling).
     pub tile_limit: u32,
+    /// Dots whose time is later than this are not printed yet (playback); `f32::MAX` shows them all.
+    pub now: f32,
 }
 
 fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -168,7 +177,7 @@ impl Renderer {
         let l_src = layout("blur", &[&bgl_params, &bgl_src]);
         let l_fin = layout("final", &[&bgl_params, &bgl_final]);
 
-        const ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Uint32];
+        const ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Uint32, 3 => Float32];
         let add = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
@@ -230,7 +239,7 @@ impl Renderer {
         let pl_blur_h = full("blur_h", &l_src, "fs_blur_h", INK_FMT);
         let pl_blur_v = full("blur_v", &l_src, "fs_blur_v", INK_FMT);
         let pl_final = full("final", &l_fin, "fs_final", OUT_FMT);
-        Renderer { device, queue, bgl_params, bgl_cov, bgl_src, bgl_final, pl_cov, pl_ink, pl_blur_h, pl_blur_v, pl_final, scratch: None, tile_limit: 4096 }
+        Renderer { device, queue, bgl_params, bgl_cov, bgl_src, bgl_final, pl_cov, pl_ink, pl_blur_h, pl_blur_v, pl_final, scratch: Vec::new(), patch: None, tile_limit: 4096, now: f32::MAX }
     }
 
     /// A renderer with its own device (tests, command line, export without a window). None if there is no adapter.
@@ -265,7 +274,7 @@ impl Renderer {
     }
 
     pub fn upload(&self, sheet: SheetDots) -> SheetBuf {
-        let bytes: &[u8] = if sheet.dots.is_empty() { &[0u8; 16] } else { bytemuck::cast_slice(&sheet.dots) };
+        let bytes: &[u8] = if sheet.dots.is_empty() { &[0u8; 20] } else { bytemuck::cast_slice(&sheet.dots) };
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("dots"),
             contents: bytes,
@@ -282,7 +291,7 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: OUT_FMT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         })
     }
@@ -348,6 +357,7 @@ impl Renderer {
             tone1: tone(s.ink_rgb(1)),
             tone2: tone(s.ink_rgb(2)),
             tone3: tone(s.ink_rgb(4)),
+            play: [self.now, 0.0, 0.0, 0.0],
         }
     }
 
@@ -392,16 +402,25 @@ impl Renderer {
 
         // scratch textures
         let key = (ext.w, ext.h, ss);
-        if self.scratch.as_ref().map(|s| s.key) != Some(key) {
-            self.scratch = Some(Scratch {
-                key,
-                cov: self.work_texture("coverage", ext.w * ss, ext.h * ss, COV_FMT),
-                ink: self.work_texture("ink", ext.w, ext.h, INK_FMT),
-                blur_h: self.work_texture("blur_h", ext.w, ext.h, INK_FMT),
-                blur_v: self.work_texture("blur_v", ext.w, ext.h, INK_FMT),
-            });
+        match self.scratch.iter().position(|s| s.key == key) {
+            Some(i) => {
+                let used = self.scratch.remove(i);
+                self.scratch.push(used);
+            }
+            None => {
+                if self.scratch.len() >= SCRATCH_SIZES {
+                    self.scratch.remove(0);
+                }
+                self.scratch.push(Scratch {
+                    key,
+                    cov: self.work_texture("coverage", ext.w * ss, ext.h * ss, COV_FMT),
+                    ink: self.work_texture("ink", ext.w, ext.h, INK_FMT),
+                    blur_h: self.work_texture("blur_h", ext.w, ext.h, INK_FMT),
+                    blur_v: self.work_texture("blur_v", ext.w, ext.h, INK_FMT),
+                });
+            }
         }
-        let sc = self.scratch.as_ref().unwrap();
+        let sc = self.scratch.last().unwrap();
 
         let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("params"),
@@ -479,6 +498,33 @@ impl Renderer {
         full(&mut enc, "final", &out_view, &self.pl_final, &bg_final, (rw, rh));
         self.queue.submit(Some(enc.finish()));
         region
+    }
+
+    /// Copy a rectangle of one picture into another.
+    pub fn copy(&self, from: &wgpu::Texture, at: (i32, i32), to: &wgpu::Texture, dest: (i32, i32), size: (u32, u32)) {
+        let end = |tex, o: (i32, i32)| wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: o.0.max(0) as u32, y: o.1.max(0) as u32, z: 0 }, aspect: wgpu::TextureAspect::All };
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("copy") });
+        enc.copy_texture_to_texture(end(from, at), end(to, dest), wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 });
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    /// Redraw `area` of a picture that holds the region `held` of the sheet; `area` lies inside it.
+    pub fn render_patch(&mut self, sb: &SheetBuf, s: &RenderSettings, ppi: f32, area: Region, held: Region, out: &wgpu::Texture) {
+        // sizes go in steps, so that work textures can be used again
+        let w = area.w.next_multiple_of(64).min(held.w);
+        let h = area.h.next_multiple_of(64).min(held.h);
+        let x = area.x.min(held.x + (held.w - w) as i32).max(held.x);
+        let y = area.y.min(held.y + (held.h - h) as i32).max(held.y);
+        let tex = match self.patch.take() {
+            Some(t) if t.width() >= w && t.height() >= h => t,
+            old => {
+                let (ow, oh) = old.map_or((0, 0), |t| (t.width(), t.height()));
+                self.out_texture(w.next_multiple_of(256).max(ow), h.next_multiple_of(256).max(oh))
+            }
+        };
+        let r = self.render_into(sb, s, ppi, Region { x, y, w, h }, &tex);
+        self.copy(&tex, (0, 0), out, (r.x - held.x, r.y - held.y), (r.w, r.h));
+        self.patch = Some(tex);
     }
 
     /// Copy the top-left `w` x `h` pixels of an Rgba8 texture back to the CPU.

@@ -245,6 +245,15 @@ impl App {
                 ui.add(egui::DragValue::new(&mut c.idle).range(0.5..=120.0).speed(0.1).suffix(" s"));
             });
             folder_row(ui, &mut c.keep, "Keep a copy of every job in", &mut c.folder, "Received jobs are saved here as .prn files");
+            ui.separator();
+            ui.label("Answering the sender (TCP and named pipe)");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.iw_reply, "Answer the ImageWriter \"who are you?\" question with").on_hover_text("The Macintosh ImageWriter driver asks this before it prints, and waits for the answer.");
+                ui.add_enabled(c.iw_reply, egui::TextEdit::singleline(&mut c.iw_id).desired_width(80.0))
+                    .on_hover_text("IW10C: 10-inch ImageWriter II with a colour ribbon. IW10: black only. IW15 / IW15C: wide carriage.");
+            });
+            ui.checkbox(&mut c.xon, "Send \"ready\" (XON) when a sender connects").on_hover_text("For serial-style senders that wait for the printer before sending. Leave it off unless a sender hangs.");
+            ui.separator();
             ui.checkbox(&mut c.autostart, "Start listening when RetroImpact opens");
             if cfg!(windows) {
                 ui.small("86Box: LPT port device = Named Pipe, mode Auto, pipe path as above, cable type 'Raw SPP with handshaking' (the other cable types are for Direct Cable Connection, not printers). Either program can be started first.");
