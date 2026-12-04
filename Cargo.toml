@@ -1,6 +1,6 @@
 [package]
 name = "rustydotmatrix"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "RetroImpact: raw 1980s dot-matrix printer data to PDF/TIFF/PNG that looks printed on the real thing. Rust + egui + wgpu."
 default-run = "rustydotmatrix"
