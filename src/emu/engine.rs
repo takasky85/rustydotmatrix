@@ -135,6 +135,10 @@ pub struct Engine {
     pub page_idx: usize,
     pub cr_adds_lf: bool,
     pub lf_adds_cr: bool,
+    /// Line feeds move the paper backwards (ImageWriter ESC r, until ESC f).
+    pub feed_reverse: bool,
+    /// Reverse feed that went above the top of a later sheet and has not been fed forward again.
+    above_top: f64,
     pub extra_space_u: f64,
 
     brush_ids: HashMap<BrushKey, usize>,
@@ -189,6 +193,8 @@ impl Engine {
             page_idx: 0,
             cr_adds_lf: false,
             lf_adds_cr: false,
+            feed_reverse: false,
+            above_top: 0.0,
             extra_space_u: 0.0,
             brush_ids: HashMap::new(),
             brushes: Vec::new(),
@@ -244,6 +250,8 @@ impl Engine {
         self.vstops.clear();
         self.cur_pass = 0;
         self.color = 0;
+        self.feed_reverse = false;
+        self.above_top = 0.0;
         self.dirty = false;
         self.line_ink = false;
         self.blank_run = 0;
@@ -372,6 +380,7 @@ impl Engine {
         self.line_ink = false;
         self.blank_run = 0;
         self.y = 0.0;
+        self.above_top = 0.0;
         self.page_idx += 1;
     }
 
@@ -406,7 +415,9 @@ impl Engine {
     pub fn lf(&mut self, keep_x: bool) {
         self.end_pass();
         self.style.wmul_so = false;
-        if !self.skip_blank_lf() {
+        if self.feed_reverse {
+            self.reverse_y(self.lead);
+        } else if !self.skip_blank_lf() {
             let lead = self.lead;
             self.advance_y(lead);
         }
@@ -415,8 +426,27 @@ impl Engine {
         }
     }
 
-    pub fn advance_y(&mut self, dy: f64) {
+    /// Feed the paper backwards. The position stops at the top edge of the sheet. On the first sheet that is where the
+    /// paper was loaded, so whatever follows is measured from there. On later sheets the part that went above the edge
+    /// is remembered and used up by the next forward feeds, so pages keep their length.
+    pub fn reverse_y(&mut self, dy: f64) {
         self.end_pass();
+        self.y -= dy;
+        if self.y < 0.0 {
+            if self.page_idx > 0 {
+                self.above_top -= self.y;
+            }
+            self.y = 0.0;
+        }
+    }
+
+    pub fn advance_y(&mut self, mut dy: f64) {
+        self.end_pass();
+        if dy > 0.0 && self.above_top > 0.0 {
+            let used = dy.min(self.above_top);
+            self.above_top -= used;
+            dy -= used;
+        }
         self.y += dy;
         let limit = self.page_len - self.bottom_margin;
         if self.y >= limit - 1e-3 && dy > 0.0 {

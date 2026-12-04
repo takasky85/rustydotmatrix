@@ -1106,7 +1106,7 @@ mixed_09|auto	2	ok
 mixed_10|auto	0	ok	
 mixed_10|auto	1	ok	
 mixed_10|auto	2	junk	100% of the dots land off the paper: graphics out of step
-mixed_10|auto	3	junk	64% of the dots land off the paper: graphics out of step
+mixed_10|auto	3	junk	61% of the dots land off the paper: graphics out of step
 mixed_10|auto	4	ok	
 mixed_10|auto	5	ok	
 mixed_10|auto	6	ok	

@@ -194,13 +194,13 @@ impl ImageWriterEngine {
                 }
                 return j;
             }
+            // these only set which way the following line feeds go; neither moves the paper itself
             'f' => {
-                let l = self.e.lead;
-                self.e.advance_y(l);
+                self.e.feed_reverse = false;
                 return i;
             }
             'r' => {
-                self.e.y = (self.e.y - self.e.lead).max(0.0);
+                self.e.feed_reverse = true;
                 return i;
             }
             'v' => return i,
@@ -332,5 +332,29 @@ impl ImageWriterEngine {
         if !body.is_empty() {
             self.e.emit_columns(body, 1, self.gdpi, 72.0, -6.0 * 20.0, false, false, false, Some(8), true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::emu::emulate::emulate;
+    use crate::emu::model::EmuOptions;
+
+    /// ESC f / ESC r only choose the direction of later line feeds. The Macintosh driver sends them all the time, so
+    /// feeding a line for each put blank space all over the page and made the page breaks drift.
+    #[test]
+    fn feed_direction_commands_do_not_move_the_paper() {
+        let print = |between: &[u8]| {
+            let mut d = b"\x1bT16\x1bG0001\xff\r\n".to_vec();
+            d.extend_from_slice(between);
+            d.extend_from_slice(b"\x1bG0001\xff\r");
+            let doc = emulate(&d, &EmuOptions { printer: "imagewriter".into(), ..Default::default() });
+            doc.pages[0].y.iter().copied().fold(0.0_f32, f32::max)
+        };
+        let plain = print(b"");
+        assert_eq!(print(b"\x1bf\x1bf\x1bf"), plain);
+        assert_eq!(print(b"\x1br\x1bf"), plain);
+        // reverse, one line back, forward again, one line on: the same place
+        assert_eq!(print(b"\x1br\n\x1bf\n"), plain);
     }
 }

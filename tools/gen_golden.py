@@ -1,6 +1,10 @@
 """Generate golden dot statistics from the original Python app, for Rust parity tests.
 
 usage: python3 -I tools/gen_golden.py /path/to/retroimpact_src_root /path/to/rustydotmatrix
+
+NOTE: the committed references include one fix the Python app does not have yet: ImageWriter ESC f / ESC r only set the
+line feed direction (see reverse_y in src/emu/engine.rs). Make the same change there first, or regenerating brings the
+old behaviour back into the references.
 """
 import json, os, random, sys, math
 src, repo = sys.argv[1], sys.argv[2]
