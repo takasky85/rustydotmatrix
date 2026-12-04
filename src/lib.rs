@@ -7,4 +7,7 @@
 pub mod emu;
 pub mod export;
 pub mod fontraster;
+pub mod layout;
 pub mod render;
+pub mod session;
+pub mod vprinter;

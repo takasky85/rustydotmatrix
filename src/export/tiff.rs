@@ -1,5 +1,8 @@
-//! A small streaming TIFF writer: one strip per band, optional Deflate, several pages per file.
+//! A small streaming TIFF writer: one strip per band, several pages per file. Compression is Deflate, or CCITT Group 4
+//! (fax) for 1-bit pages.
 use super::pixels::{convert_rows, row_bytes, Colour};
+use fax::encoder::Encoder;
+use fax::{Color, VecWriter};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -65,7 +68,9 @@ impl<W: Write + Seek> TiffWriter<W> {
         };
         let raw = convert_rows(rgba, width, rows as usize, colour, true);
         debug_assert_eq!(raw.len(), row_bytes(width, colour) * rows as usize);
-        let data = if deflate {
+        let data = if deflate && colour == Colour::Mono {
+            group4(&raw, width, rows as usize)?
+        } else if deflate {
             let mut z = ZlibEncoder::new(Vec::new(), Compression::new(6));
             z.write_all(&raw)?;
             z.finish()?
@@ -121,7 +126,7 @@ impl<W: Write + Seek> TiffWriter<W> {
             (256, 4, 1, p.width),
             (257, 4, 1, p.height),
             (258, 3, spp, if spp == 3 { bps_off } else { bits }),
-            (259, 3, 1, if p.deflate { 8 } else { 1 }),
+            (259, 3, 1, if !p.deflate { 1 } else if p.colour == Colour::Mono { 4 } else { 8 }),
             (262, 3, 1, photometric),
             (273, 4, n, if n > 1 { so_off } else { p.offsets[0] }),
             (277, 3, 1, spp),
@@ -159,10 +164,56 @@ impl<W: Write + Seek> TiffWriter<W> {
     }
 }
 
+/// CCITT T.6 for one strip of packed 1-bit rows (1 = black). Every strip starts from a white reference line.
+fn group4(packed: &[u8], width: usize, rows: usize) -> io::Result<Vec<u8>> {
+    let width16 = u16::try_from(width).map_err(|_| io::Error::other("page too wide for Group 4"))?;
+    let stride = row_bytes(width, Colour::Mono);
+    let mut enc = Encoder::new(VecWriter::new());
+    for row in packed.chunks_exact(stride).take(rows) {
+        let pels = (0..width).map(|x| if row[x / 8] & (0x80 >> (x % 8)) != 0 { Color::Black } else { Color::White });
+        enc.encode_line(pels, width16).unwrap_or_else(|e| match e {});
+    }
+    Ok(enc.finish().unwrap_or_else(|e| match e {}).finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// What goes into a Group 4 strip comes out of an independent decode pixel for pixel.
+    #[test]
+    fn group4_roundtrip() {
+        let (w, h) = (203usize, 40usize);
+        let mut state = 12345u32;
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                // blank rows, solid rows, edges at both ends and noise
+                let black = match y {
+                    0 => false,
+                    1 => true,
+                    2 => x == 0 || x == w - 1,
+                    3..=20 => (x / 7 + y / 3) % 3 == 0,
+                    _ => (state >> 16) & 3 == 0,
+                };
+                let v = if black { 0 } else { 255 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let packed = convert_rows(&rgba, w, h, Colour::Mono, true);
+        let strip = group4(&packed, w, h).unwrap();
+        let mut got: Vec<Vec<bool>> = Vec::new();
+        fax::decoder::decode_g4(strip.into_iter(), w as u16, Some(h as u16), |t| {
+            got.push(fax::decoder::pels(t, w as u16).map(|c| c == Color::Black).collect());
+        });
+        assert_eq!(got.len(), h);
+        for (y, row) in got.iter().enumerate() {
+            let want: Vec<bool> = (0..w).map(|x| rgba[(y * w + x) * 4] == 0).collect();
+            assert_eq!(row, &want, "row {y}");
+        }
+    }
 
     #[test]
     fn writes_a_valid_two_page_file() {

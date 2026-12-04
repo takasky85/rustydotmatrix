@@ -1,5 +1,6 @@
 //! Export sheets as PNG, PDF or TIFF. Pages are rendered band by band on the GPU and streamed into the encoders, so a
 //! 1200 dpi page does not need a gigabyte of RAM.
+pub mod pagespec;
 pub mod pdf;
 pub mod pixels;
 pub mod tiff;
