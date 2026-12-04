@@ -1,6 +1,6 @@
 [package]
 name = "rustydotmatrix"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "RetroImpact: raw 1980s dot-matrix printer data to PDF/TIFF/PNG that looks printed on the real thing. Rust + egui + wgpu."
 default-run = "rustydotmatrix"
@@ -45,13 +45,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
+# the native window handle, to give the window its icon
+raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

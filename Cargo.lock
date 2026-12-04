@@ -2486,7 +2486,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustydotmatrix"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -2497,6 +2497,7 @@ dependencies = [
  "naga",
  "png 0.17.16",
  "pollster",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

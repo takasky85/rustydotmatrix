@@ -130,6 +130,8 @@ fn file_name(p: &Path) -> String {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         retroimpact::emu::glyphs::set_font_raster(Box::new(AbRaster::new()));
+        #[cfg(windows)]
+        set_window_icon(cc);
         // Ctrl +/-/0 zoom the pages, not the whole interface
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let rs = cc.wgpu_render_state.clone().expect("RetroImpact needs the wgpu renderer");
@@ -644,6 +646,30 @@ impl eframe::App for App {
             }
         }
         storage.set_string("session", to_json(&session));
+    }
+}
+
+/// Give the window the icon built into the .exe (build.rs). eframe sets `with_icon` on whichever window is active, so a
+/// window that opens behind another one is left without an icon.
+#[cfg(windows)]
+fn set_window_icon(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON};
+    /// The resource number `winresource` gives the icon.
+    const ICON_ID: usize = 1;
+    let Ok(handle) = cc.window_handle() else { return };
+    let RawWindowHandle::Win32(window) = handle.as_raw() else { return };
+    let hwnd = window.hwnd.get() as *mut core::ffi::c_void;
+    for (kind, width, height) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {
+        // SAFETY: the handle is this program's own live window; the icon is loaded from this program's own resources
+        // and stays loaded for as long as the window exists.
+        unsafe {
+            let icon = LoadImageW(GetModuleHandleW(std::ptr::null()), ICON_ID as *const u16, IMAGE_ICON, GetSystemMetrics(width), GetSystemMetrics(height), LR_DEFAULTCOLOR);
+            if !icon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+            }
+        }
     }
 }
 
